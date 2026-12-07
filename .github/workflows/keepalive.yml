@@ -1,7 +1,8 @@
 name: Keep the schedule alive
 
 # GitHub turns off scheduled workflows in a public repo after 60 days without
-# a commit. This re-enables the workout check once a week so it never stops.
+# a commit. This re-enables the workout check (and itself) once a week so it
+# never stops.
 on:
   schedule:
     - cron: "17 3 * * 1"     # Mondays 03:17 UTC
@@ -15,7 +16,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Re-enable the workout check
+      # Re-enabling a workflow resets its 60-day timer. This job re-enables
+      # itself too, otherwise GitHub would switch the keepalive off as well.
+      - name: Re-enable the workout check and this keepalive
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/check.yml/enable"
+        run: |
+          for wf in check.yml keepalive.yml; do
+            gh api -X PUT "repos/${{ github.repository }}/actions/workflows/$wf/enable"
+          done

@@ -27,9 +27,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
 
       # state.json remembers your latest Oura login and which workouts
       # you've already been pinged about. GitHub keeps it between runs.
+      # It's encrypted, because this cache isn't private in a public repo.
       - name: Load saved state
         uses: actions/cache/restore@v4
         with:
@@ -44,6 +49,7 @@ jobs:
           OURA_CLIENT_SECRET: ${{ secrets.OURA_CLIENT_SECRET }}
           OURA_REFRESH_TOKEN: ${{ secrets.OURA_REFRESH_TOKEN }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          STATE_KEY: ${{ secrets.STATE_KEY }}   # optional
 
       - name: Save state
         if: always()
