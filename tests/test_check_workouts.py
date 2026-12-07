@@ -20,11 +20,19 @@ GOALS = [
 ]
 
 
+def read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
 def workout(id_, day, activity, hour=8, label=None, tz="+07:00"):
     return {"id": id_, "day": day.isoformat(), "activity": activity, "label": label,
             "start_datetime": f"{day}T{hour:02d}:00:00{tz}",
             "end_datetime": f"{day}T{hour:02d}:45:00{tz}",
             "calories": 300, "distance": None, "intensity": "hard"}
+
+
+NEW_REFRESH = "new-refresh-token-1234567890"
 
 
 class FakeServers:
@@ -42,7 +50,7 @@ class FakeServers:
             if not self.login_ok:
                 raise urllib.error.HTTPError(url, 400, "bad token", {}, None)
             return io.BytesIO(json.dumps({"access_token": "a", "expires_in": 3600,
-                                          "refresh_token": "r2"}).encode())
+                                          "refresh_token": NEW_REFRESH}).encode())
         if "workout" in url:
             if "next_token" not in url:
                 body = {"data": self.workouts[:1], "next_token": "page2"}
@@ -122,17 +130,17 @@ class TestEncryption(Base):
     def test_state_is_encrypted_on_disk(self):
         self.fake.workouts = [workout("a", self.today, "cycling")]
         cw.main()
-        raw = open(self.state_file, "rb").read()
-        self.assertNotIn(b"r2", raw)
+        raw = read_bytes(self.state_file)
+        self.assertNotIn(NEW_REFRESH.encode(), raw)
         self.assertNotIn(b"refresh_token", raw)
-        self.assertEqual(cw.load_state()["refresh_token"], "r2")
+        self.assertEqual(cw.load_state()["refresh_token"], NEW_REFRESH)
 
     def test_old_plaintext_state_is_migrated(self):
         with open(self.state_file, "w") as f:
             json.dump({"refresh_token": "old", "seen": {}}, f)
         self.assertEqual(cw.load_state()["refresh_token"], "old")
         cw.main()
-        self.assertFalse(open(self.state_file, "rb").read().startswith(b"{"))
+        self.assertFalse(read_bytes(self.state_file).startswith(b"{"))
 
     def test_wrong_key_starts_fresh(self):
         cw.save_state({"refresh_token": "x"})
