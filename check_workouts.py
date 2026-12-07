@@ -4,17 +4,21 @@ with your progress against the weekly goals in goals.json.
 
 GitHub runs this every 15 minutes (see .github/workflows/check.yml).
 It needs these secrets: OURA_CLIENT_ID, OURA_CLIENT_SECRET,
-OURA_REFRESH_TOKEN, NTFY_TOPIC.
+OURA_REFRESH_TOKEN, NTFY_TOPIC. STATE_KEY is optional (see load_state).
 """
 
+import base64
 import datetime as dt
 import hashlib
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from cryptography.fernet import Fernet, InvalidToken
 
 TOKEN_URL = "https://api.ouraring.com/oauth/token"
 WORKOUT_URL = "https://api.ouraring.com/v2/usercollection/workout"
@@ -25,17 +29,44 @@ DAYS_TO_LOOK_BACK = 2  # catches workouts that sync late
 HTTP_TIMEOUT = 30  # seconds; a hung request would otherwise block every later run
 
 
+class LoginBroken(Exception):
+    """None of the saved Oura logins work any more."""
+
+
+def state_cipher():
+    """The saved state holds your Oura login, and GitHub's cache of a public repo
+    isn't private, so it's always stored encrypted. The key comes from the
+    STATE_KEY secret if you add one, otherwise from OURA_CLIENT_SECRET."""
+    secret = os.environ.get("STATE_KEY") or os.environ["OURA_CLIENT_SECRET"]
+    digest = hashlib.sha256(b"oura-workout-alert state v1:" + secret.encode()).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
+
+
 def load_state():
     try:
-        with open(STATE_FILE) as f:
-            return json.load(f)
+        with open(STATE_FILE, "rb") as f:
+            raw = f.read().strip()
     except FileNotFoundError:
+        return {}
+    if not raw:
+        return {}
+    if raw.startswith(b"{"):
+        print("Found unencrypted state from an older version; it will be encrypted now")
+        return json.loads(raw)
+    try:
+        return json.loads(state_cipher().decrypt(raw))
+    except InvalidToken:
+        # The key secret changed. Start fresh; the OURA_REFRESH_TOKEN secret is the fallback.
+        print("Couldn't decrypt saved state (did STATE_KEY or OURA_CLIENT_SECRET change?). Starting fresh.")
         return {}
 
 
 def save_state(state):
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f)
+    data = state_cipher().encrypt(json.dumps(state).encode())
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, STATE_FILE)  # never leave a half-written file behind
 
 
 def post_form(url, fields):
@@ -79,8 +110,8 @@ def get_access_token(state):
         save_state(state)  # save right away so a new refresh token is never lost
         return state["access_token"]
 
-    raise SystemExit("No working refresh token. Run get_token.py again and update "
-                     "the OURA_REFRESH_TOKEN secret.")
+    raise LoginBroken("No working refresh token. Run get_token.py again and update "
+                      "the OURA_REFRESH_TOKEN secret.")
 
 
 def load_settings():
@@ -135,18 +166,36 @@ def describe(workout):
     return title, " · ".join(parts)
 
 
+def normalize(name):
+    """'strength_training', 'strengthTraining' and 'Strength Training' all become
+    'strength training'."""
+    name = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name or "")
+    return " ".join(re.split(r"[\s_\-]+", name.lower())).strip()
+
+
 def matching_goal(workout, goals):
-    """Which goal does this workout count toward? Looks at the activity and your label."""
-    text = f"{workout.get('label') or ''} {workout.get('activity') or ''}"
-    text = text.lower().replace("_", " ")
+    """Which goal does this workout count toward? Checked in this order:
+    1. a word from a goal's "matches" in the label you gave the workout in Oura
+    2. Oura's activity name listed exactly in a goal's "activities"
+    3. a word from a goal's "matches" anywhere in Oura's activity name
+    """
+    label = normalize(workout.get("label"))
+    activity = normalize(workout.get("activity"))
+    if label:
+        for goal in goals:
+            if any(normalize(word) in label for word in goal.get("matches", [])):
+                return goal
     for goal in goals:
-        if any(word.lower() in text for word in goal["matches"]):
+        if activity and activity in {normalize(a) for a in goal.get("activities", [])}:
+            return goal
+    for goal in goals:
+        if any(normalize(word) in activity for word in goal.get("matches", [])):
             return goal
     return None
 
 
-def weekly_progress(workouts, goals, day=None):
-    """Count the workouts in the week of `day` (default: this week) per goal."""
+def goal_counts(workouts, goals, day=None):
+    """How many workouts count toward each goal in the week of `day` (default: this week)."""
     monday = week_start(day)
     sunday = monday + dt.timedelta(days=6)
     counts = {goal["name"]: 0 for goal in goals}
@@ -154,7 +203,13 @@ def weekly_progress(workouts, goals, day=None):
         goal = matching_goal(workout, goals)
         if goal and monday.isoformat() <= workout["day"] <= sunday.isoformat():
             counts[goal["name"]] += 1
+    return counts
 
+
+def weekly_progress(workouts, goals, day=None):
+    """The progress lines for the week of `day` (default: this week)."""
+    monday = week_start(day)
+    counts = goal_counts(workouts, goals, day)
     done, lines = 0, []
     for goal in goals:
         target = goal.get("times_per_week", 1)
@@ -179,20 +234,78 @@ def started(workout):
     return dt.datetime.fromisoformat(workout["start_datetime"])
 
 
-def notify(title, message):
+def notify(title, message, tags=("muscle",), priority=3):
     payload = {"topic": os.environ["NTFY_TOPIC"], "title": title,
-               "message": message, "tags": ["muscle"]}
+               "message": message, "tags": list(tags), "priority": priority}
     req = urllib.request.Request(NTFY_SERVER, data=json.dumps(payload).encode(),
                                  headers={"Content-Type": "application/json"})
     urllib.request.urlopen(req, timeout=HTTP_TIMEOUT).close()
     print(f"Sent: {title} | {message}")
 
 
+WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+
+def reminder_due(name, settings, state, now):
+    """Is this week's reminder (e.g. "recap") due now and not yet sent?"""
+    rule = (settings.get("reminders") or {}).get(name)
+    if not rule:
+        return False  # turned off in goals.json
+    day = WEEKDAYS.index(rule["day"].lower())
+    at = dt.time.fromisoformat(rule["time"])
+    this_week = week_start(now.date()).isoformat()
+    already_sent = state.get("reminders_sent", {}).get(name) == this_week
+    # Sent on the first check at or after the set time, any time later that day
+    return not already_sent and now.weekday() == day and now.time() >= at
+
+
+def send_reminders(workouts, goals, settings, state):
+    now = dt.datetime.now()
+    this_week = week_start(now.date()).isoformat()
+    sent = state.setdefault("reminders_sent", {})
+
+    if reminder_due("midweek", settings, state, now):
+        counts = goal_counts(workouts, goals)
+        todo = [g["name"] for g in goals if counts[g["name"]] < g.get("times_per_week", 1)]
+        if todo:  # nothing to nudge about if every goal is already done
+            notify(f"Midweek check-in: {len(todo)} to go",
+                   "Still to do this week: " + ", ".join(todo) + "\n\n"
+                   + weekly_progress(workouts, goals), tags=["alarm_clock"])
+        sent["midweek"] = this_week
+        save_state(state)
+
+    if reminder_due("recap", settings, state, now):
+        notify("Your week in workouts", weekly_progress(workouts, goals),
+               tags=["calendar"])
+        sent["recap"] = this_week
+        save_state(state)
+
+
+def login(state):
+    """Get an access token, and ping you once when the Oura login breaks or comes back."""
+    try:
+        token = get_access_token(state)
+    except LoginBroken as err:
+        if not state.get("login_broken"):
+            notify("Oura login stopped working ⚠️",
+                   "Workout alerts are paused. On your computer, run get_token.py again "
+                   "and paste the new token into the OURA_REFRESH_TOKEN secret on GitHub.",
+                   tags=["warning"], priority=4)
+            state["login_broken"] = True
+            save_state(state)
+        raise SystemExit(str(err))
+    if state.pop("login_broken", None):
+        notify("Oura login is working again ✅", "Workout alerts are back on.",
+               tags=["white_check_mark"])
+        save_state(state)
+    return token
+
+
 def main():
     settings = load_settings()
     goals = settings["goals"]
     state = load_state()
-    access_token = get_access_token(state)
+    access_token = login(state)
     try:
         workouts = fetch_workouts(access_token)
     except urllib.error.HTTPError as err:
@@ -201,7 +314,7 @@ def main():
         # The saved access token was revoked early; get a fresh one and retry once.
         print("Saved Oura login was rejected, refreshing it")
         state.pop("access_token", None)
-        workouts = fetch_workouts(get_access_token(state))
+        workouts = fetch_workouts(login(state))
 
     first_run = "seen" not in state
     seen = state.setdefault("seen", {})  # workout id -> day, so we never ping twice
@@ -232,6 +345,7 @@ def main():
               - dt.timedelta(days=1)).isoformat()
     state["seen"] = {i: day for i, day in seen.items() if day >= cutoff}  # keep it small
     save_state(state)
+    send_reminders(workouts, goals, settings, state)
     print(f"Checked {len(workouts)} workouts.")
 
 
