@@ -22,6 +22,7 @@ STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 GOALS_FILE = os.environ.get("GOALS_FILE", "goals.json")
 NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh")
 DAYS_TO_LOOK_BACK = 2  # catches workouts that sync late
+HTTP_TIMEOUT = 30  # seconds; a hung request would otherwise block every later run
 
 
 def load_state():
@@ -39,7 +40,8 @@ def save_state(state):
 
 def post_form(url, fields):
     data = urllib.parse.urlencode(fields).encode()
-    with urllib.request.urlopen(urllib.request.Request(url, data=data)) as resp:
+    req = urllib.request.Request(url, data=data)
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
         return json.load(resp)
 
 
@@ -90,21 +92,26 @@ def load_settings():
     return settings
 
 
-def week_start():
-    today = dt.date.today()
-    return today - dt.timedelta(days=today.weekday())  # Monday
+def week_start(day=None):
+    day = day or dt.date.today()
+    return day - dt.timedelta(days=day.weekday())  # Monday
 
 
 def fetch_workouts(access_token, start=None):
     today = dt.date.today()
     start = start or min(week_start(), today - dt.timedelta(days=DAYS_TO_LOOK_BACK))
     end = today + dt.timedelta(days=1)
-    query = urllib.parse.urlencode({"start_date": start.isoformat(),
-                                    "end_date": end.isoformat()})
-    req = urllib.request.Request(f"{WORKOUT_URL}?{query}",
-                                 headers={"Authorization": f"Bearer {access_token}"})
-    with urllib.request.urlopen(req) as resp:
-        data = json.load(resp)["data"]
+    params = {"start_date": start.isoformat(), "end_date": end.isoformat()}
+    data = []
+    while True:  # Oura pages its results; follow next_token until done
+        req = urllib.request.Request(f"{WORKOUT_URL}?{urllib.parse.urlencode(params)}",
+                                     headers={"Authorization": f"Bearer {access_token}"})
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            page = json.load(resp)
+        data.extend(page.get("data", []))
+        if not page.get("next_token"):
+            break
+        params["next_token"] = page["next_token"]
     print(f"Asked Oura for workouts from {start} to {end} ({dt.datetime.now():%H:%M} local): got {len(data)}")
     return data
 
@@ -138,13 +145,14 @@ def matching_goal(workout, goals):
     return None
 
 
-def weekly_progress(workouts, goals):
-    """Count this week's workouts per goal and build the progress lines."""
-    monday = week_start().isoformat()
+def weekly_progress(workouts, goals, day=None):
+    """Count the workouts in the week of `day` (default: this week) per goal."""
+    monday = week_start(day)
+    sunday = monday + dt.timedelta(days=6)
     counts = {goal["name"]: 0 for goal in goals}
     for workout in workouts:
         goal = matching_goal(workout, goals)
-        if goal and workout["day"] >= monday:
+        if goal and monday.isoformat() <= workout["day"] <= sunday.isoformat():
             counts[goal["name"]] += 1
 
     done, lines = 0, []
@@ -158,11 +166,17 @@ def weekly_progress(workouts, goals):
             extra = f" ({count}/{target})" if target > 1 else ""
             lines.append(f"⬜ {goal['name']}{extra}")
 
+    week = "this week" if monday == week_start() else f"week of {monday:%b %-d}"
     if done == len(goals):
-        summary = f"🎉 All {done} goals done this week!"
+        summary = f"🎉 All {done} goals done {week}!"
     else:
-        summary = f"This week: {done} of {len(goals)} goals done"
+        summary = f"{week[0].upper() + week[1:]}: {done} of {len(goals)} goals done"
     return summary + "\n" + "\n".join(lines)
+
+
+def started(workout):
+    """Start time as a real datetime, so workouts in different timezones sort right."""
+    return dt.datetime.fromisoformat(workout["start_datetime"])
 
 
 def notify(title, message):
@@ -170,7 +184,7 @@ def notify(title, message):
                "message": message, "tags": ["muscle"]}
     req = urllib.request.Request(NTFY_SERVER, data=json.dumps(payload).encode(),
                                  headers={"Content-Type": "application/json"})
-    urllib.request.urlopen(req).close()
+    urllib.request.urlopen(req, timeout=HTTP_TIMEOUT).close()
     print(f"Sent: {title} | {message}")
 
 
@@ -179,17 +193,24 @@ def main():
     goals = settings["goals"]
     state = load_state()
     access_token = get_access_token(state)
-    workouts = fetch_workouts(access_token)
+    try:
+        workouts = fetch_workouts(access_token)
+    except urllib.error.HTTPError as err:
+        if err.code != 401:
+            raise
+        # The saved access token was revoked early; get a fresh one and retry once.
+        print("Saved Oura login was rejected, refreshing it")
+        state.pop("access_token", None)
+        workouts = fetch_workouts(get_access_token(state))
 
     first_run = "seen" not in state
-    seen = state.get("seen", {})  # workout id -> day, so we never ping twice
+    seen = state.setdefault("seen", {})  # workout id -> day, so we never ping twice
 
     if first_run:
         # Don't spam old workouts the first time; just say hello.
         notify("Oura pinger connected ✅", weekly_progress(workouts, goals))
     else:
-        new = sorted((w for w in workouts if w["id"] not in seen),
-                     key=lambda w: w["start_datetime"])
+        new = sorted((w for w in workouts if w["id"] not in seen), key=started)
         for workout in new:
             title, stats = describe(workout)
             goal = matching_goal(workout, goals)
@@ -197,9 +218,14 @@ def main():
                 title = f"{goal['name']} ✅  ({title})"
             else:
                 stats += f"\n(Not linked to a goal. Oura called it \"{workout.get('activity')}\")"
-            # Progress only counts workouts up to this one, so each ping is accurate
-            so_far = [w for w in workouts if w["start_datetime"] <= workout["start_datetime"]]
-            notify(title, stats + "\n\n" + weekly_progress(so_far, goals))
+            # Progress only counts workouts up to this one, in that workout's own
+            # week (a Sunday workout that syncs on Monday shows last week's tally)
+            so_far = [w for w in workouts if started(w) <= started(workout)]
+            day = dt.date.fromisoformat(workout["day"])
+            notify(title, stats + "\n\n" + weekly_progress(so_far, goals, day))
+            # Remember it right away, so a failure on the next ping never repeats this one
+            seen[workout["id"]] = workout["day"]
+            save_state(state)
 
     seen.update({w["id"]: w["day"] for w in workouts})
     cutoff = (min(week_start(), dt.date.today() - dt.timedelta(days=DAYS_TO_LOOK_BACK))

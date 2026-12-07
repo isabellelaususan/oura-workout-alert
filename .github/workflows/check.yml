@@ -10,9 +10,17 @@ on:
 concurrency:
   group: oura-check          # never run two checks at once
 
+permissions:
+  contents: read
+
 jobs:
   check:
+    # Only run on the main branch. A run on another branch saves its state to a
+    # separate cache, so main would never see a refresh token that run received
+    # (Oura refresh tokens are single use), and main would lose its Oura login.
+    if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
+    timeout-minutes: 5       # a stuck run would otherwise hold up every later check
     steps:
       - uses: actions/checkout@v4
 
